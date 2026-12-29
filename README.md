@@ -19,8 +19,8 @@ Add both packages to `package.blood`. `smtp.net` uses Blood's `tls` and `tls.io`
 Package {
     name: "app"
     deps: [
-        Dep { name: "smtp", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", branch: "main", path: "smtp" } }
-        Dep { name: "smtp.net", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", branch: "main", path: "smtp/net" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "smtp", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp" } }
+        Dep { name: "smtp.net", source: .Git { url: "https://github.com/Miskoto/blood-smtp.git", tag: "v0.1.0", path: "smtp/net" }, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
         Grant { via: ["smtp.net", "tls"], caps: [.Fs] }
@@ -140,4 +140,4 @@ blood run smtp.example.main                                   # live probes, bel
 
 ## License
 
-Not chosen yet.
+[MIT](LICENSE), the same as Blood.

@@ -1,0 +1,11 @@
+/// Live checks of `smtp.net` against real servers. Sends no mail: every run stops at MAIL FROM,
+/// which an unauthenticated client is refused.
+Package {
+    name: "smtp.example"
+    entry: "smtp.example.main"
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "smtp", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "smtp.net", source: .Path { path: "../net" }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

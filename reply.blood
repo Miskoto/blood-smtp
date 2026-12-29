@@ -1,0 +1,64 @@
+/// SMTP server replies (RFC 5321 §4.2), parsed within limits.
+namespace smtp
+
+/// One server reply: a three-digit code and its text lines (without the code).
+pub struct Reply {
+    pub code: u64
+    pub lines: Vec<str>
+}
+
+/// The reply's text lines joined with spaces, for error messages.
+pub fn Reply.text(r: Reply) -> str {
+    std.text.join(r.lines, " ")
+}
+
+/// Is the code 2xx.
+pub fn Reply.is_ok(r: Reply) -> bool {
+    r.code >= 200 && r.code < 300
+}
+
+/// How much a server may send in one reply before the client gives up.
+@derive(Copy)
+pub struct ReplyLimits {
+    /// Longest reply line in bytes, CRLF excluded. RFC 5321 allows 512; servers send more.
+    pub max_line: u64 = 2048
+    /// Most lines in one reply.
+    pub max_lines: u64 = 128
+}
+
+/// The first complete reply in `buf` and how many bytes it used, or `.None` when more bytes are
+/// needed. Lines must end in CRLF; every line of a multi-line reply must carry the same code.
+pub fn parse_reply(buf: [u8], limits: ReplyLimits) -> Option<(Reply, u64)> fails { smtp.Error } {
+    let n = buf.len()
+    let crlf = std.bytes.of_str("\r\n")
+    let lines: Vec<str> = []
+    let code = 0u64
+    let pos = 0u64
+    loop {
+        let eol = std.bytes.find(buf, pos, n, crlf)
+        if eol >= n {
+            if n - pos > limits.max_line { fail smtp.Error { kind: .ReplyTooLong, stage: .Setup } }
+            return .None
+        }
+        if eol - pos > limits.max_line { fail smtp.Error { kind: .ReplyTooLong, stage: .Setup } }
+        let len = eol - pos
+        if len < 3 { fail smtp.Error { kind: .BadReply, stage: .Setup } }
+        let d0 = buf[pos]
+        let d1 = buf[pos + 1]
+        let d2 = buf[pos + 2]
+        if d0 < 50 || d0 > 53 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { fail smtp.Error { kind: .BadReply, stage: .Setup } }
+        let this_code = (d0 - 48).to_u64() * 100 + (d1 - 48).to_u64() * 10 + (d2 - 48).to_u64()
+        if lines.len() > 0 && this_code != code { fail smtp.Error { kind: .BadReply, stage: .Setup } }
+        code = this_code
+        let more = len > 3 && buf[pos + 3] == 45
+        if len > 3 && buf[pos + 3] != 45 && buf[pos + 3] != 32 { fail smtp.Error { kind: .BadReply, stage: .Setup } }
+        let text_start = if len > 3 { pos + 4 } else { pos + 3 }
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(buf[text_start..eol])
+        lines.push(std.bytes.Bytes.into_str_lossy(move raw))
+        if lines.len() > limits.max_lines { fail smtp.Error { kind: .ReplyTooLong, stage: .Setup } }
+        pos = eol + 2
+        if !more { break }
+    }
+    .Some((Reply { code, lines }, pos))
+}

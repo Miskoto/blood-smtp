@@ -1,0 +1,383 @@
+/// The SMTP client state machine (RFC 5321, STARTTLS RFC 3207, AUTH RFC 4954). Sans-I/O: the
+/// caller asks `next()` what to do and moves bytes between the client and the socket.
+namespace smtp
+
+/// How the connection is protected.
+@derive(Copy, Eq)
+pub enum TlsMode {
+    /// Plain connect (port 587 or 25), then STARTTLS. If the server does not offer it, fail.
+    StartTls
+    /// The caller completed TLS before the greeting (port 465).
+    Implicit
+    /// No TLS at all, for a local relay or a test server. Credentials are refused in this mode.
+    Plaintext
+}
+
+/// A login for AUTH PLAIN or AUTH LOGIN.
+pub struct Credentials {
+    pub user: str
+    pub password: str
+}
+
+/// How the client talks to the server.
+pub struct Config {
+    /// This host's name for EHLO, such as `app.example.com`.
+    pub helo_name: str
+    pub tls: TlsMode = TlsMode.StartTls
+    pub auth: Option<Credentials> = Option<Credentials>.None
+    pub limits: ReplyLimits = ReplyLimits {}
+}
+
+/// What to send: the SMTP envelope and the message bytes (usually `Message.render`).
+pub struct Envelope {
+    pub from: str
+    pub to: Vec<str>
+    pub data: Vec<u8>
+}
+
+/// The envelope for `m`: its `from`, every recipient including `bcc`, and its rendered bytes.
+pub fn Envelope.from_message(m: Message) -> Envelope fails { smtp.Error } {
+    Envelope { from: m.from.email.clone(), to: m.recipients(), data: m.render()? }
+}
+
+/// A recipient the server refused while others were accepted.
+pub struct Refused {
+    pub recipient: str
+    pub code: u64
+    pub detail: str
+}
+
+/// What happened, once the server accepted the message.
+pub struct Report {
+    pub accepted: Vec<str>
+    pub refused: Vec<Refused>
+    /// The server's final reply text, which usually names the queue id.
+    pub queued: str
+    /// Whether the session was encrypted and authenticated.
+    pub tls: bool
+    pub authenticated: bool
+}
+
+/// What the caller should do next.
+pub enum Action {
+    /// Write these bytes to the connection.
+    Send { bytes: Vec<u8> }
+    /// Read from the connection and pass what arrives to `receive`.
+    Receive
+    /// Run the TLS client handshake on the connection, then call `tls_started`. Verify the
+    /// server certificate against the host you dialed.
+    StartTls
+    /// The message was accepted; close the connection.
+    Done { report: Report }
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Greeting
+    Ehlo
+    StartTls
+    TlsPending
+    AuthPlain
+    AuthLoginUser
+    AuthLoginPass
+    AuthLoginDone
+    Mail
+    Rcpt
+    Data
+    Body
+    Quit
+    Done
+}
+
+/// What EHLO said the server supports.
+@derive(Copy)
+priv struct Extensions {
+    starttls: bool = false
+    auth_plain: bool = false
+    auth_login: bool = false
+    size: u64 = 0
+}
+
+/// One SMTP delivery of one envelope.
+pub struct Client {
+    priv cfg: Config
+    priv env: Envelope
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv state: State
+    priv tls: bool
+    priv authenticated: bool
+    priv ext: Extensions
+    priv rcpt: u64
+    priv accepted: Vec<str>
+    priv refused: Vec<Refused>
+    priv queued: str
+}
+
+/// A client for one delivery. Checks everything that can be checked before connecting: the
+/// EHLO name, every address (nothing with a line break can reach a command), at least one
+/// recipient, and no credentials over `TlsMode.Plaintext`.
+pub fn Client.new(cfg: Config, env: Envelope) -> Client fails { smtp.Error } {
+    let h = cfg.helo_name
+    if h.is_empty() || h.len() > 255 { fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "helo_name" } }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        if c <= 32 || c >= 127 { fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "helo_name" } }
+    }
+    if cfg.tls == .Plaintext && cfg.auth.is_some() {
+        fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "credentials need TLS" }
+    }
+    check_address(env.from)?
+    if env.to.len() == 0 { fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "no recipients" } }
+    for r in env.to { check_address(r)? }
+    Client {
+        cfg: cfg.clone(),
+        env: Envelope { from: env.from.clone(), to: env.to.clone(), data: dot_stuff(env.data) },
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        state: .Greeting,
+        tls: cfg.tls == .Implicit,
+        authenticated: false,
+        ext: Extensions {},
+        rcpt: 0,
+        accepted: [],
+        refused: [],
+        queued: "",
+    }
+}
+
+/// Bytes read from the connection.
+pub fn Client.receive(mut c: Client, data: [u8]) {
+    c.rx.push_bytes(data)
+}
+
+/// The TLS handshake asked for by `Action.StartTls` finished. Everything learned before it is
+/// forgotten and EHLO is sent again, as RFC 3207 §4.2 requires.
+pub fn Client.tls_started(mut c: Client) fails { smtp.Error } {
+    if c.state != .TlsPending { fail smtp.Error { kind: .Misuse, stage: .StartTls, detail: "no STARTTLS pending" } }
+    c.tls = true
+    c.ext = Extensions {}
+    c.rx.clear()
+    c.command("EHLO ", c.cfg.helo_name.clone())
+    c.state = .Ehlo
+}
+
+/// Is the client waiting for the TLS handshake it asked for with `Action.StartTls`.
+pub fn Client.awaiting_tls(c: Client) -> bool {
+    c.state == .TlsPending
+}
+
+/// What to do next. Call it again after doing it.
+pub fn Client.next(mut c: Client) -> Action fails { smtp.Error } {
+    loop {
+        if c.tx.len() > 0 {
+            let out = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+            break Action.Send { bytes: std.bytes.Bytes.into_vec(move out) }
+        }
+        if c.state == .Done {
+            break Action.Done {
+                report: Report {
+                    accepted: c.accepted.clone(),
+                    refused: c.refused.clone(),
+                    queued: c.queued.clone(),
+                    tls: c.tls,
+                    authenticated: c.authenticated,
+                },
+            }
+        }
+        if c.state == .TlsPending { fail smtp.Error { kind: .Misuse, stage: .StartTls, detail: "call tls_started after the handshake" } }
+        let parsed = try parse_reply(c.rx.view_of(), c.cfg.limits)
+        let found = match move parsed {
+            .Ok(r) => r,
+            .Err(e) => fail smtp.Error { kind: e.kind, stage: c.stage_name() },
+        }
+        let .Some((reply, used)) = found else { break Action.Receive }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(c.rx.view_of()[used..c.rx.len()])
+        c.rx = rest
+        c.handle(reply)?
+        if c.state == .TlsPending { break Action.StartTls }
+    }
+}
+
+/// The stage the client is in, for errors.
+priv fn Client.stage_name(c: Client) -> Stage {
+    match c.state {
+        .Greeting => .Greeting,
+        .Ehlo => .Ehlo,
+        .StartTls | .TlsPending => .StartTls,
+        .AuthPlain | .AuthLoginUser | .AuthLoginPass | .AuthLoginDone => .Auth,
+        .Mail => .Mail,
+        .Rcpt => .Rcpt,
+        .Data => .Data,
+        .Body | .Quit | .Done => .Message,
+    }
+}
+
+/// Queues `verb` + `arg` + CRLF.
+priv fn Client.command(mut c: Client, verb: str, arg: str) {
+    c.tx.push_str(verb)
+    c.tx.push_str(arg)
+    c.tx.push_str("\r\n")
+}
+
+/// Fails with the server's reply as a refusal at the current stage.
+priv fn Client.refuse(c: Client, kind: ErrorKind, reply: Reply) fails { smtp.Error } {
+    fail smtp.Error { kind, stage: c.stage_name(), code: reply.code, detail: reply.text() }
+}
+
+/// Advances on one reply.
+priv fn Client.handle(mut c: Client, reply: Reply) fails { smtp.Error } {
+    if reply.code == 421 { c.refuse(.Rejected, reply)? }
+    match c.state {
+        .Greeting => {
+            if reply.code != 220 { c.refuse(.Rejected, reply)? }
+            c.command("EHLO ", c.cfg.helo_name.clone())
+            c.state = .Ehlo
+        }
+        .Ehlo => {
+            if reply.code != 250 { c.refuse(.Rejected, reply)? }
+            c.ext = parse_extensions(reply)
+            c.after_ehlo()?
+        }
+        .StartTls => {
+            if reply.code != 220 { c.refuse(.TlsUnavailable, reply)? }
+            if c.rx.len() > 0 { fail smtp.Error { kind: .StartTlsInjection, stage: .StartTls } }
+            c.state = .TlsPending
+        }
+        .AuthPlain | .AuthLoginDone => {
+            if reply.code != 235 { c.refuse(.AuthFailed, reply)? }
+            c.authenticated = true
+            c.start_mail()?
+        }
+        .AuthLoginUser => {
+            if reply.code != 334 { c.refuse(.AuthFailed, reply)? }
+            let .Some(cred) = c.cfg.auth.clone() else { fail smtp.Error { kind: .Misuse, stage: .Auth } }
+            c.command("", std.enc.base64_str(std.bytes.of_str(cred.user), .Standard))
+            c.state = .AuthLoginPass
+        }
+        .AuthLoginPass => {
+            if reply.code != 334 { c.refuse(.AuthFailed, reply)? }
+            let .Some(cred) = c.cfg.auth.clone() else { fail smtp.Error { kind: .Misuse, stage: .Auth } }
+            c.command("", std.enc.base64_str(std.bytes.of_str(cred.password), .Standard))
+            c.state = .AuthLoginDone
+        }
+        .Mail => {
+            if reply.code != 250 { c.refuse(.Rejected, reply)? }
+            c.state = .Rcpt
+            c.rcpt = 0
+            c.next_rcpt()?
+        }
+        .Rcpt => {
+            let who = c.env.to[c.rcpt].clone()
+            if reply.code == 250 || reply.code == 251 {
+                c.accepted.push(who)
+            } else {
+                c.refused.push(Refused { recipient: who, code: reply.code, detail: reply.text() })
+            }
+            c.rcpt = c.rcpt + 1
+            c.next_rcpt()?
+        }
+        .Data => {
+            if reply.code != 354 { c.refuse(.Rejected, reply)? }
+            c.tx.push_bytes(c.env.data)
+            c.state = .Body
+        }
+        .Body => {
+            if reply.code != 250 { c.refuse(.Rejected, reply)? }
+            c.queued = reply.text()
+            c.command("QUIT", "")
+            c.state = .Quit
+        }
+        .Quit => c.state = .Done,
+        .TlsPending | .Done => fail smtp.Error { kind: .Misuse, stage: c.stage_name() },
+    }
+}
+
+/// After a successful EHLO: STARTTLS if still needed, then AUTH if configured, then MAIL.
+priv fn Client.after_ehlo(mut c: Client) fails { smtp.Error } {
+    if !c.tls && c.cfg.tls == .StartTls {
+        if !c.ext.starttls { fail smtp.Error { kind: .TlsUnavailable, stage: .Ehlo, detail: "server does not offer STARTTLS" } }
+        c.command("STARTTLS", "")
+        c.state = .StartTls
+        return
+    }
+    let .Some(cred) = c.cfg.auth.clone() else {
+        c.start_mail()?
+        return
+    }
+    // Never reached without TLS: `Client.new` refuses credentials with `TlsMode.Plaintext`,
+    // and `TlsMode.StartTls` only gets here after the handshake.
+    if !c.tls { fail smtp.Error { kind: .Misuse, stage: .Auth, detail: "AUTH without TLS" } }
+    if c.ext.auth_plain {
+        let plain = std.bytes.Bytes.new()
+        plain.push_byte(0)
+        plain.push_str(cred.user)
+        plain.push_byte(0)
+        plain.push_str(cred.password)
+        c.command("AUTH PLAIN ", std.enc.base64_str(plain.view_of(), .Standard))
+        plain.truncate_zeroize(0)
+        c.state = .AuthPlain
+    } else if c.ext.auth_login {
+        c.command("AUTH LOGIN", "")
+        c.state = .AuthLoginUser
+    } else {
+        fail smtp.Error { kind: .AuthUnavailable, stage: .Auth }
+    }
+}
+
+/// Sends MAIL FROM, with SIZE when the server advertised a limit.
+priv fn Client.start_mail(mut c: Client) fails { smtp.Error } {
+    let arg = "<"
+    arg.push(c.env.from)
+    arg.push(">")
+    if c.ext.size > 0 {
+        if c.env.data.len() > c.ext.size { fail smtp.Error { kind: .MessageTooLarge, stage: .Mail } }
+        arg.push(" SIZE=")
+        std.text.push_u64(mut arg, c.env.data.len())
+    }
+    c.command("MAIL FROM:", arg)
+    c.state = .Mail
+}
+
+/// Sends the next RCPT TO, or DATA once every recipient has had its turn.
+priv fn Client.next_rcpt(mut c: Client) fails { smtp.Error } {
+    if c.rcpt < c.env.to.len() {
+        let arg = "<"
+        arg.push(c.env.to[c.rcpt])
+        arg.push(">")
+        c.command("RCPT TO:", arg)
+        return
+    }
+    if c.accepted.len() == 0 {
+        let first = c.refused[0].clone()
+        fail smtp.Error { kind: .NoRecipients, stage: .Rcpt, code: first.code, detail: first.detail }
+    }
+    c.command("DATA", "")
+    c.state = .Data
+}
+
+/// The extensions an EHLO reply lists, keywords in any case.
+priv fn parse_extensions(reply: Reply) -> Extensions {
+    let ext = Extensions {}
+    for i in 1..reply.lines.len() {
+        let words = reply.lines[i].trim().split(" ")
+        if words.len() == 0 { continue }
+        let key = words[0]
+        if lower_eq(key, "starttls") { ext.starttls = true }
+        if lower_eq(key, "size") && words.len() > 1 {
+            let n: Option<u64> = try std.num.parse_u64(words[1])
+            if n is .Some(v) { ext.size = v }
+        }
+        // `AUTH PLAIN LOGIN`, and the old `AUTH=PLAIN LOGIN` some servers still send.
+        let is_auth = lower_eq(key, "auth") || (key.len() > 5 && lower_eq(key[0..5].clone(), "auth="))
+        if is_auth {
+            for j in 0..words.len() {
+                let w = if j == 0 && key.len() > 5 { key[5..key.len()].clone() } else { words[j].clone() }
+                if lower_eq(w, "plain") { ext.auth_plain = true }
+                if lower_eq(w, "login") { ext.auth_login = true }
+            }
+        }
+    }
+    ext
+}

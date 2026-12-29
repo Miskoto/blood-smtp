@@ -1,0 +1,215 @@
+/// Encodings mail needs: address checks, RFC 2047 header words, quoted-printable, wrapped
+/// base64, RFC 5322 dates, and DATA dot-stuffing.
+namespace smtp
+
+priv const CR: u8 = 13
+priv const LF: u8 = 10
+priv const DOT: u8 = 46
+
+/// Fails unless `email` is a plain `local@domain` address that is safe inside a header and an
+/// SMTP command: 3 to 254 printable ASCII bytes, one `@` with text on both sides, no
+/// whitespace, controls, or `<>()[],;:"\`. Non-ASCII (SMTPUTF8) addresses are not supported yet.
+pub fn check_address(email: str) fails { smtp.Error } {
+    let n = email.len()
+    let at = email.find("@") ?? n
+    let bad = n < 3 || n > 254 || at == 0 || at + 1 >= n || (email.find_from("@", at + 1) ?? n) < n
+    if bad { fail smtp.Error { kind: .InvalidAddress, stage: .Setup, detail: email.clone() } }
+    for i in 0..n {
+        let c = email.byte(i)
+        let forbidden = c <= 32 || c >= 127 || c == 60 || c == 62 || c == 40 || c == 41 || c == 91 || c == 93 || c == 44 || c == 59 || c == 58 || c == 34 || c == 92
+        if forbidden { fail smtp.Error { kind: .InvalidAddress, stage: .Setup, detail: email.clone() } }
+    }
+}
+
+/// Is every byte of `s` printable ASCII (space to `~`).
+priv fn is_printable_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+/// Does `s` hold a CR or an LF.
+priv fn has_line_break(s: str) -> bool {
+    s.contains("\r") || s.contains("\n")
+}
+
+/// Appends `text` for an unstructured header (`Subject`): as is when it is short printable
+/// ASCII, otherwise as RFC 2047 `=?UTF-8?B?...?=` words of at most 75 bytes, folded onto
+/// continuation lines and never splitting a character. Line breaks are refused.
+pub fn push_header_text(mut out: str, text: str) fails { smtp.Error } {
+    if has_line_break(text) { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: "line break in header text" } }
+    if is_printable_ascii(text) && text.len() <= 900 && !text.contains("=?") {
+        out.push(text)
+        return
+    }
+    push_encoded_words(mut out, text)
+}
+
+/// Appends `text` as folded RFC 2047 base64 words.
+priv fn push_encoded_words(mut out: str, text: str) {
+    let pos = 0u64
+    let first = true
+    while pos < text.len() {
+        let end = if pos + 45 >= text.len() { text.len() } else { text.floor_char_boundary(pos + 45) }
+        let stop = if end <= pos { text.len() } else { end }
+        if !first { out.push("\r\n ") }
+        out.push("=?UTF-8?B?")
+        out.push(std.enc.base64_str(std.bytes.of_str(text[pos..stop].clone()), .Standard))
+        out.push("?=")
+        first = false
+        pos = stop
+    }
+}
+
+/// Appends a display name for an address header: as is when it is a plain word or phrase, a
+/// quoted string when it holds specials, and RFC 2047 words when it is not ASCII.
+priv fn push_display_name(mut out: str, name: str) fails { smtp.Error } {
+    if has_line_break(name) { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: "line break in display name" } }
+    if !is_printable_ascii(name) || name.contains("=?") {
+        push_encoded_words(mut out, name)
+        return
+    }
+    let plain = loop (i: u64 = 0) {
+        if i >= name.len() { break true }
+        let c = name.byte(i)
+        let atext = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 32 || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 47 || c == 61 || c == 63 || c == 94 || c == 95 || c == 96 || c == 123 || c == 124 || c == 125 || c == 126
+        if !atext { break false }
+        continue(i + 1)
+    }
+    if plain {
+        out.push(name)
+        return
+    }
+    out.push("\"")
+    let run = 0u64
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == 34 || c == 92 {
+            out.push(name[run..i])
+            out.push("\\")
+            run = i
+        }
+    }
+    out.push(name[run..name.len()])
+    out.push("\"")
+}
+
+/// Hex digits for `=XX` escapes.
+priv const HEX: str = "0123456789ABCDEF"
+
+/// Appends `text` as quoted-printable (RFC 2045 §6.7): any line ending becomes CRLF, lines stay
+/// under 76 bytes with soft breaks, and only printable ASCII other than `=` goes through as is.
+pub fn push_quoted_printable(mut out: std.bytes.Bytes, text: [u8]) {
+    let n = text.len()
+    let col = 0u64
+    let i = 0u64
+    while i < n {
+        let c = text[i]
+        if c == CR || c == LF {
+            if c == CR && i + 1 < n && text[i + 1] == LF { i = i + 1 }
+            out.push_str("\r\n")
+            col = 0
+        } else {
+            let at_eol = i + 1 >= n || text[i + 1] == CR || text[i + 1] == LF
+            // A dot that starts a line is escaped too, so no line of the body can read as an
+            // SMTP end of data even before dot-stuffing.
+            let literal = ((c >= 33 && c <= 126 && c != 61) || ((c == 32 || c == 9) && !at_eol)) && !(c == DOT && col == 0)
+            let width = if literal { 1u64 } else { 3u64 }
+            if col + width > 75 {
+                out.push_str("=\r\n")
+                col = 0
+            }
+            if literal {
+                out.push_byte(c)
+            } else {
+                out.push_byte(61)
+                out.push_byte(HEX.byte((c / 16).to_u64()))
+                out.push_byte(HEX.byte((c % 16).to_u64()))
+            }
+            col = col + width
+        }
+        i = i + 1
+    }
+}
+
+/// Appends `data` as base64 in lines of 76 characters, each ending in CRLF.
+pub fn push_base64_lines(mut out: std.bytes.Bytes, data: [u8]) {
+    let b64 = std.enc.base64_str(data, .Standard)
+    let pos = 0u64
+    while pos < b64.len() {
+        let end = std.num.min(b64.len(), pos + 76)
+        out.push_str(b64[pos..end])
+        out.push_str("\r\n")
+        pos = end
+    }
+}
+
+priv const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Appends `n` with at least two digits.
+priv fn push_2(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
+}
+
+/// An RFC 5322 date for `unix_secs` in UTC, such as `Tue, 29 Dec 2026 10:00:00 +0000`.
+pub fn format_date(unix_secs: u64) -> str {
+    let days = unix_secs / 86400
+    let secs = unix_secs % 86400
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1u64 } else { 0u64 })
+    let out = ""
+    out.push(DAYS[days % 7])
+    out.push(", ")
+    std.text.push_u64(mut out, d)
+    out.push(" ")
+    out.push(MONTHS[m - 1])
+    out.push(" ")
+    std.text.push_u64(mut out, y)
+    out.push(" ")
+    push_2(mut out, secs / 3600)
+    out.push(":")
+    push_2(mut out, secs / 60 % 60)
+    out.push(":")
+    push_2(mut out, secs % 60)
+    out.push(" +0000")
+    out
+}
+
+/// `data` ready for SMTP DATA (RFC 5321 §4.5.2): every CR, LF or CRLF becomes CRLF, a dot that
+/// starts a line is doubled, and the end-of-data line `.` CRLF is appended. Normalizing bare CR
+/// and LF is what stops SMTP smuggling (CVE-2023-51766): no byte sequence in `data` can end the
+/// message early on any server.
+pub fn dot_stuff(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 64 + 8)
+    let n = data.len()
+    let line_start = true
+    let i = 0u64
+    while i < n {
+        let c = data[i]
+        if c == CR || c == LF {
+            if c == CR && i + 1 < n && data[i + 1] == LF { i = i + 1 }
+            out.push_str("\r\n")
+            line_start = true
+        } else {
+            if line_start && c == DOT { out.push_byte(DOT) }
+            out.push_byte(c)
+            line_start = false
+        }
+        i = i + 1
+    }
+    if !line_start { out.push_str("\r\n") }
+    out.push_str(".\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}

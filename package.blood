@@ -1,0 +1,9 @@
+/// `smtp`: sending e-mail. A MIME message builder (text, HTML, attachments, UTF-8 headers) and a
+/// sans-I/O SMTP client state machine (EHLO, STARTTLS, AUTH PLAIN/LOGIN, MAIL, RCPT, DATA) that
+/// refuses to send a password without TLS. Pure Blood (`caps: []`), zero FFI, zero `unsafe`:
+/// the caller moves bytes between the client and a socket.
+Package {
+    name: "smtp"
+    version: "0.1.0"
+    caps: []
+}

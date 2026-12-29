@@ -1,0 +1,482 @@
+/// Scripted SMTP conversations, protocol attacks, message rendering and encodings for `smtp`.
+namespace smtp.tests
+
+/// What a scripted conversation produced.
+priv struct Run {
+    sent: str
+    err: Option<smtp.Error>
+    report: Option<smtp.Report>
+}
+
+/// Drives a client against a scripted server: each `Receive` gets the next entry of `server`.
+/// `sent` is everything the client wrote, with `<TLS>` where it asked for the handshake. Stops
+/// with neither error nor report when the script runs out.
+priv fn talk(cfg: smtp.Config, env: smtp.Envelope, server: [str]) -> Run {
+    let sent = ""
+    let made = try smtp.Client.new(cfg, env)
+    let c = match move made {
+        .Ok(c) => c,
+        .Err(e) => return Run { sent, err: .Some(e), report: .None },
+    }
+    let i = 0u64
+    loop {
+        let step = try c.next()
+        match move step {
+            .Err(e) => break Run { sent, err: .Some(e), report: .None },
+            .Ok(action) => match move action {
+                smtp.Action.Send { bytes } => sent.push(std.bytes.Bytes.into_str_lossy(move std.bytes.Bytes.from_vec(move bytes))),
+                smtp.Action.Receive => {
+                    if i >= server.len() { break Run { sent, err: .None, report: .None } }
+                    c.receive(std.bytes.of_str(server[i]))
+                    i = i + 1
+                }
+                smtp.Action.StartTls => {
+                    sent.push("<TLS>")
+                    let r = try c.tls_started()
+                    if r is .Err(e) { break Run { sent, err: .Some(e), report: .None } }
+                }
+                smtp.Action.Done { report } => break Run { sent, err: .None, report: .Some(report) },
+            },
+        }
+    }
+}
+
+priv fn env(to: Vec<str>) -> smtp.Envelope {
+    smtp.Envelope { from: "a@x.test", to: to.clone(), data: std.bytes.of_str("Subject: hi\r\n\r\nHello\r\n") }
+}
+
+priv fn cfg(tls: smtp.TlsMode, auth: bool) -> smtp.Config {
+    let creds = if auth { Option<smtp.Credentials>.Some(smtp.Credentials { user: "ann", password: "secret" }) } else { Option<smtp.Credentials>.None }
+    smtp.Config { helo_name: "app.test", tls, auth: creds }
+}
+
+priv fn kind(r: Run) -> Option<smtp.ErrorKind> {
+    if r.err is .Some(e) { return .Some(e.kind) }
+    .None
+}
+
+priv const GREET: str = "220 mail.example.com ESMTP\r\n"
+priv const DATA_SENT: str = "Subject: hi\r\n\r\nHello\r\n.\r\n"
+
+// Conversations
+
+test "STARTTLS, then AUTH PLAIN, then the message" {
+    let r = talk(cfg(.StartTls, true), env(["b@y.test"]), [
+        GREET,
+        "250-mail.example.com\r\n250-STARTTLS\r\n250 SIZE 1000\r\n",
+        "220 2.0.0 Ready to start TLS\r\n",
+        "250-mail.example.com\r\n250-AUTH LOGIN PLAIN\r\n250 SIZE 1000\r\n",
+        "235 2.7.0 Authentication successful\r\n",
+        "250 2.1.0 Ok\r\n",
+        "250 2.1.5 Ok\r\n",
+        "354 End data with <CR><LF>.<CR><LF>\r\n",
+        "250 2.0.0 Ok: queued as 4F2A\r\n",
+        "221 2.0.0 Bye\r\n",
+    ])
+    let want = "EHLO app.test\r\nSTARTTLS\r\n<TLS>EHLO app.test\r\nAUTH PLAIN AGFubgBzZWNyZXQ=\r\nMAIL FROM:<a@x.test> SIZE=25\r\nRCPT TO:<b@y.test>\r\nDATA\r\n"
+    want.push(DATA_SENT)
+    want.push("QUIT\r\n")
+    assert r.sent == want
+    assert kind(r) == .None
+    let .Some(rep) = r.report else {
+        assert false
+        return
+    }
+    assert rep.accepted == ["b@y.test"]
+    assert rep.refused.len() == 0
+    assert rep.queued == "2.0.0 Ok: queued as 4F2A"
+    assert rep.tls
+    assert rep.authenticated
+}
+
+test "implicit TLS with AUTH LOGIN" {
+    let r = talk(cfg(.Implicit, true), env(["b@y.test"]), [
+        GREET, "250-mail.example.com\r\n250 AUTH=LOGIN\r\n", "334 VXNlcm5hbWU6\r\n", "334 UGFzc3dvcmQ6\r\n",
+        "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n", "221 bye\r\n",
+    ])
+    let want = "EHLO app.test\r\nAUTH LOGIN\r\nYW5u\r\nc2VjcmV0\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\n"
+    want.push(DATA_SENT)
+    want.push("QUIT\r\n")
+    assert r.sent == want
+    assert r.report.is_some()
+}
+
+test "plaintext to a local relay, no AUTH, replies split across reads" {
+    let r = talk(cfg(.Plaintext, false), env(["b@y.test"]), [
+        "22", "0 relay\r\n250", "-relay\r\n250 STARTTLS\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n", "221 bye\r\n",
+    ])
+    let want = "EHLO app.test\r\nMAIL FROM:<a@x.test>\r\nRCPT TO:<b@y.test>\r\nDATA\r\n"
+    want.push(DATA_SENT)
+    want.push("QUIT\r\n")
+    assert r.sent == want
+    let .Some(rep) = r.report else {
+        assert false
+        return
+    }
+    assert !rep.tls
+    assert !rep.authenticated
+}
+
+test "a refused recipient is reported while the others get the message" {
+    let r = talk(cfg(.Plaintext, false), env(["b@y.test", "nobody@y.test"]), [
+        GREET, "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "550 5.1.1 No such user\r\n", "354 go\r\n", "250 queued\r\n", "221 bye\r\n",
+    ])
+    let .Some(rep) = r.report else {
+        assert false
+        return
+    }
+    assert rep.accepted == ["b@y.test"]
+    assert rep.refused.len() == 1
+    assert rep.refused[0].recipient == "nobody@y.test"
+    assert rep.refused[0].code == 550
+    assert rep.refused[0].detail == "5.1.1 No such user"
+}
+
+test "every recipient refused fails before DATA" {
+    let r = talk(cfg(.Plaintext, false), env(["b@y.test"]), [GREET, "250 ok\r\n", "250 ok\r\n", "550 5.1.1 No such user\r\n"])
+    assert kind(r) == .Some(.NoRecipients)
+    assert !r.sent.contains("DATA")
+    let .Some(e) = r.err else {
+        assert false
+        return
+    }
+    assert e.code == 550
+    assert std.text.show(e) == "every recipient refused at RCPT TO: 550 5.1.1 No such user"
+}
+
+// Security
+
+test "no STARTTLS offered: fail before anything secret is sent" {
+    let r = talk(cfg(.StartTls, true), env(["b@y.test"]), [GREET, "250-mail.example.com\r\n250 AUTH PLAIN\r\n"])
+    assert kind(r) == .Some(.TlsUnavailable)
+    assert r.sent == "EHLO app.test\r\n"
+}
+
+test "STARTTLS refused by the server fails" {
+    let r = talk(cfg(.StartTls, false), env(["b@y.test"]), [GREET, "250-mail.example.com\r\n250 STARTTLS\r\n", "454 4.7.0 TLS not available\r\n"])
+    assert kind(r) == .Some(.TlsUnavailable)
+    assert r.sent == "EHLO app.test\r\nSTARTTLS\r\n"
+    let .Some(e) = r.err else {
+        assert false
+        return
+    }
+    assert e.code == 454
+    assert e.stage == .StartTls
+}
+
+test "bytes injected after the STARTTLS go-ahead drop the connection (CVE-2011-0411)" {
+    let r = talk(cfg(.StartTls, true), env(["b@y.test"]), [
+        GREET, "250-mail.example.com\r\n250 STARTTLS\r\n", "220 go ahead\r\n250-evil\r\n250 AUTH PLAIN\r\n",
+    ])
+    assert kind(r) == .Some(.StartTlsInjection)
+    assert r.sent == "EHLO app.test\r\nSTARTTLS\r\n"
+}
+
+test "credentials over plaintext are refused before connecting" {
+    let made = try smtp.Client.new(cfg(.Plaintext, true), env(["b@y.test"]))
+    let .Err(e) = made else {
+        assert false
+        return
+    }
+    assert e.kind == .InvalidConfig
+}
+
+test "the server's EHLO before TLS is forgotten after it" {
+    // AUTH is only listed before TLS; after the handshake the server offers none, so the client
+    // must not use what the plaintext EHLO said.
+    let r = talk(cfg(.StartTls, true), env(["b@y.test"]), [
+        GREET, "250-mail.example.com\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n", "220 go\r\n", "250 mail.example.com\r\n",
+    ])
+    assert kind(r) == .Some(.AuthUnavailable)
+    assert !r.sent.contains("AUTH")
+}
+
+test "wrong password and 421 shutdowns fail with the server's reply" {
+    let bad_pass = talk(cfg(.Implicit, true), env(["b@y.test"]), [GREET, "250-mail.example.com\r\n250 AUTH PLAIN\r\n", "535 5.7.8 Bad credentials\r\n"])
+    let .Some(e) = bad_pass.err else {
+        assert false
+        return
+    }
+    assert e.kind == .AuthFailed
+    assert e.stage == .Auth
+    assert e.code == 535
+    assert !bad_pass.sent.contains("MAIL")
+    let closing = talk(cfg(.Plaintext, false), env(["b@y.test"]), ["421 4.3.2 Shutting down\r\n"])
+    assert kind(closing) == .Some(.Rejected)
+}
+
+test "a message larger than the server's SIZE is not sent" {
+    let r = talk(cfg(.Plaintext, false), env(["b@y.test"]), [GREET, "250-x\r\n250 SIZE 10\r\n"])
+    assert kind(r) == .Some(.MessageTooLarge)
+    assert !r.sent.contains("MAIL")
+}
+
+test "addresses and EHLO names that could inject commands are refused" {
+    let evil = smtp.Envelope { from: "a@x.test>\r\nRCPT TO:<victim@y.test", to: ["b@y.test"], data: [] }
+    assert kind(talk(cfg(.Plaintext, false), evil, [])) == .Some(.InvalidAddress)
+    let evil_to = smtp.Envelope { from: "a@x.test", to: ["b@y.test> NOTIFY=NEVER"], data: [] }
+    assert kind(talk(cfg(.Plaintext, false), evil_to, [])) == .Some(.InvalidAddress)
+    let bad_helo = smtp.Config { helo_name: "app.test\r\nRSET" }
+    assert kind(talk(bad_helo, env(["b@y.test"]), [])) == .Some(.InvalidConfig)
+    assert kind(talk(cfg(.Plaintext, false), env([]), [])) == .Some(.InvalidConfig)
+}
+
+test "driving the client out of order is a Misuse, not a crash" {
+    let .Ok(c) = try smtp.Client.new(cfg(.Plaintext, false), env(["b@y.test"])) else {
+        assert false
+        return
+    }
+    let r = try c.tls_started()
+    let .Err(e) = r else {
+        assert false
+        return
+    }
+    assert e.kind == .Misuse
+}
+
+// Replies
+
+test "replies: multi-line, split, limits, malformed" {
+    let lim = smtp.ReplyLimits {}
+    let .Ok(multi) = try smtp.parse_reply(std.bytes.of_str("250-a\r\n250-b\r\n250 c\r\nrest"), lim) else {
+        assert false
+        return
+    }
+    let .Some((reply, used)) = multi else {
+        assert false
+        return
+    }
+    assert reply.code == 250
+    assert reply.lines == ["a", "b", "c"]
+    assert used == 21
+    let .Ok(bare) = try smtp.parse_reply(std.bytes.of_str("250\r\n"), lim) else {
+        assert false
+        return
+    }
+    assert bare.is_some()
+    let .Ok(partial) = try smtp.parse_reply(std.bytes.of_str("250-a\r\n250 b"), lim) else {
+        assert false
+        return
+    }
+    assert partial.is_none()
+    let .Ok(lf_only) = try smtp.parse_reply(std.bytes.of_str("250 ok\n"), lim) else {
+        assert false
+        return
+    }
+    assert lf_only.is_none()
+    let mixed = try smtp.parse_reply(std.bytes.of_str("250-a\r\n550 b\r\n"), lim)
+    assert mixed.err().map { move e => e.kind } == .Some(.BadReply)
+    let letters = try smtp.parse_reply(std.bytes.of_str("2x0 a\r\n"), lim)
+    assert letters.err().map { move e => e.kind } == .Some(.BadReply)
+    let code600 = try smtp.parse_reply(std.bytes.of_str("600 a\r\n"), lim)
+    assert code600.err().map { move e => e.kind } == .Some(.BadReply)
+    let small = smtp.ReplyLimits { max_line: 8, max_lines: 2 }
+    let long_line = try smtp.parse_reply(std.bytes.of_str("250 123456789"), small)
+    assert long_line.err().map { move e => e.kind } == .Some(.ReplyTooLong)
+    let many = try smtp.parse_reply(std.bytes.of_str("250-a\r\n250-b\r\n250-c\r\n250 d\r\n"), small)
+    assert many.err().map { move e => e.kind } == .Some(.ReplyTooLong)
+}
+
+// Encodings
+
+test "dot-stuffing normalizes every line ending, which stops SMTP smuggling" {
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str("a\r\n.\r\nb")), std.bytes.of_str("a\r\n..\r\nb\r\n.\r\n"))
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str("a\n.\nb\n")), std.bytes.of_str("a\r\n..\r\nb\r\n.\r\n"))
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str("x\r\n.\ry")), std.bytes.of_str("x\r\n..\r\ny\r\n.\r\n"))
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str("x\n.\r\nMAIL FROM:<evil@x>")), std.bytes.of_str("x\r\n..\r\nMAIL FROM:<evil@x>\r\n.\r\n"))
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str(".hidden")), std.bytes.of_str("..hidden\r\n.\r\n"))
+    assert std.bytes.eq(smtp.dot_stuff(std.bytes.of_str("")), std.bytes.of_str(".\r\n"))
+}
+
+test "dates are RFC 5322 in UTC" {
+    assert smtp.format_date(0) == "Thu, 1 Jan 1970 00:00:00 +0000"
+    assert smtp.format_date(951782400) == "Tue, 29 Feb 2000 00:00:00 +0000"
+    assert smtp.format_date(1798538400) == "Tue, 29 Dec 2026 10:00:00 +0000"
+    assert smtp.format_date(4102444799) == "Thu, 31 Dec 2099 23:59:59 +0000"
+}
+
+priv fn qp(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    smtp.push_quoted_printable(mut out, std.bytes.of_str(s))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "quoted-printable" {
+    assert qp("plain text") == "plain text"
+    assert qp("a=b") == "a=3Db"
+    assert qp("trailing \nspace\t") == "trailing=20\r\nspace=09"
+    assert qp("я") == "=D1=8F"
+    assert qp("line\n.dot") == "line\r\n=2Edot"
+    let long = ""
+    for _ in 0..100 { long.push("x") }
+    let wrapped = qp(long)
+    assert wrapped.starts_with("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=\r\n")
+    for line in wrapped.split("\r\n") { assert line.len() <= 76 }
+}
+
+test "addresses" {
+    assert (try smtp.check_address("ann@example.com")).is_ok()
+    assert (try smtp.check_address("a.b+tag@sub.example.co")).is_ok()
+    for bad in ["", "ann", "@example.com", "ann@", "a@b@c", "ann @x.test", "ann@x.test\r\n", "<ann@x.test>", "ann@x.test,b@y.test", "анна@x.test"] {
+        assert (try smtp.check_address(bad)).is_err()
+    }
+}
+
+// Messages
+
+priv fn base(subject: str) -> smtp.Message {
+    smtp.Message {
+        from: smtp.Address.named("Shop", "shop@x.test"),
+        to: [smtp.Address.new("ann@y.test")],
+        subject: subject.clone(),
+        text: "Hi",
+        date: 1798538400,
+        id: "abc123",
+    }
+}
+
+priv fn rendered(m: smtp.Message) -> str {
+    let .Ok(bytes) = try m.render() else {
+        assert false
+        return ""
+    }
+    std.bytes.Bytes.into_str_lossy(move std.bytes.Bytes.from_vec(move bytes))
+}
+
+priv fn render_err(m: smtp.Message) -> Option<smtp.ErrorKind> {
+    let r = try m.render()
+    r.err().map { move e => e.kind }
+}
+
+test "a plain text message" {
+    let want = "Date: Tue, 29 Dec 2026 10:00:00 +0000\r\nFrom: Shop <shop@x.test>\r\nTo: ann@y.test\r\nSubject: Your order\r\nMessage-ID: <abc123@x.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHi\r\n"
+    assert rendered(base("Your order")) == want
+}
+
+test "UTF-8 subjects and names become RFC 2047 words; quotes are escaped" {
+    let m = base("Привет, мир")
+    m.to = [smtp.Address.named("Анна", "ann@y.test"), smtp.Address.named("Smith, John \"JJ\"", "j@y.test")]
+    let s = rendered(m)
+    assert s.contains("\r\nSubject: =?UTF-8?B?0J/RgNC40LLQtdGCLCDQvNC40YA=?=\r\n")
+    assert s.contains("\r\nTo: =?UTF-8?B?0JDQvdC90LA=?= <ann@y.test>,\r\n \"Smith, John \\\"JJ\\\"\" <j@y.test>\r\n")
+}
+
+test "long subjects fold into words of at most 75 bytes" {
+    let subject = ""
+    for _ in 0..40 { subject.push("ёж ") }
+    let s = rendered(base(subject))
+    for line in s.split("\r\n") { assert line.len() <= 998 }
+    assert s.contains("?=\r\n =?UTF-8?B?")
+}
+
+test "bcc gets the message but never a header" {
+    let m = base("x")
+    m.bcc = [smtp.Address.new("secret@y.test")]
+    assert !rendered(m).contains("secret")
+    assert m.recipients() == ["ann@y.test", "secret@y.test"]
+    let .Ok(e) = try smtp.Envelope.from_message(m) else {
+        assert false
+        return
+    }
+    assert e.to == ["ann@y.test", "secret@y.test"]
+    assert e.from == "shop@x.test"
+}
+
+test "text, HTML and an attachment make multipart/mixed with alternative inside" {
+    let m = base("Report")
+    m.html = "<p>Hi</p>"
+    m.attachments = [
+        smtp.Attachment { filename: "a.txt", content_type: "text/plain", data: std.bytes.of_str("hello") },
+        smtp.Attachment { filename: "отчёт.pdf", data: std.bytes.of_str("hello") },
+    ]
+    let s = rendered(m)
+    assert s.contains("Content-Type: multipart/mixed; boundary=\"=_mix_abc123\"\r\n\r\n--=_mix_abc123\r\nContent-Type: multipart/alternative; boundary=\"=_alt_abc123\"")
+    assert s.contains("--=_alt_abc123\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Hi</p>\r\n--=_alt_abc123--\r\n")
+    assert s.contains("Content-Disposition: attachment; filename=\"a.txt\"\r\n\r\naGVsbG8=\r\n")
+    assert s.contains("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.pdf\r\n")
+    assert s.ends_with("--=_mix_abc123--\r\n")
+}
+
+test "header injection through any field is refused" {
+    assert render_err(base("hi\r\nBcc: victim@y.test")) == .Some(.InvalidHeader)
+    let name = base("x")
+    name.from = smtp.Address.named("Shop\r\nBcc: v@y.test", "shop@x.test")
+    assert render_err(name) == .Some(.InvalidHeader)
+    let extra = base("x")
+    extra.headers = [("Bcc", "victim@y.test")]
+    assert render_err(extra) == .Some(.InvalidHeader)
+    extra.headers = [("X-Tag", "a\r\nBcc: v@y.test")]
+    assert render_err(extra) == .Some(.InvalidHeader)
+    extra.headers = [("X Tag", "a")]
+    assert render_err(extra) == .Some(.InvalidHeader)
+    extra.headers = [("List-Unsubscribe", "<https://x.test/u>")]
+    assert rendered(extra).contains("\r\nList-Unsubscribe: <https://x.test/u>\r\n")
+    let to = base("x")
+    to.to = [smtp.Address.new("a@y.test>, evil@y.test")]
+    assert render_err(to) == .Some(.InvalidAddress)
+    let id = base("x")
+    id.id = "a b"
+    assert render_err(id) == .Some(.InvalidConfig)
+    let att = base("x")
+    att.attachments = [smtp.Attachment { filename: "a.txt", content_type: "text/plain\r\nX: y", data: [] }]
+    assert render_err(att) == .Some(.InvalidHeader)
+}
+
+test "a rendered message is 7-bit, CRLF only, with short lines" {
+    let m = base("Тема")
+    m.text = "Строка\nдругая\r\n.точка\rконец"
+    m.html = "<b>жирный</b>"
+    m.attachments = [smtp.Attachment { filename: "b.bin", data: std.bytes.of_str("\u{0}\u{1}\u{ff}") }]
+    let .Ok(bytes) = try m.render() else {
+        assert false
+        return
+    }
+    let col = 0u64
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        assert c < 128
+        if c == 10 { assert i > 0 && bytes[i - 1] == 13 }
+        if c == 13 { assert i + 1 < bytes.len() && bytes[i + 1] == 10 }
+        col = if c == 10 { 0u64 } else { col + 1 }
+        assert col <= 999
+    }
+}
+
+// Robustness: a hostile server may send anything.
+
+priv const SERVER_BITS: [str; 14] = [
+    "220 hi\r\n", "250 ok\r\n", "250-STARTTLS\r\n", "250 AUTH PLAIN LOGIN\r\n", "334 x\r\n", "235 ok\r\n",
+    "354 go\r\n", "221 bye\r\n", "421 bye\r\n", "550 no\r\n", "\r\n", "250-", "2", "ÿ",
+]
+
+test "whatever a server sends, no trap and no password before TLS" (seed: u64, mut t: std.Tape) {
+    let script: Vec<str> = []
+    for _ in 0..t.pick(24) {
+        let chunk = ""
+        for _ in 0..(1 + t.pick(3)) { chunk.push(SERVER_BITS[t.pick(SERVER_BITS.len())]) }
+        script.push(chunk)
+    }
+    let r = talk(cfg(.StartTls, true), env(["b@y.test", "c@y.test"]), script)
+    let tls_at = r.sent.find("<TLS>") ?? r.sent.len()
+    let auth_at = r.sent.find("AUTH") ?? r.sent.len()
+    let pass_at = r.sent.find("c2VjcmV0") ?? r.sent.len()
+    let plain_at = r.sent.find("AGFubgBzZWNyZXQ=") ?? r.sent.len()
+    assert auth_at >= tls_at
+    assert pass_at >= tls_at
+    assert plain_at >= tls_at
+}
+
+test "parsing arbitrary reply bytes never traps" (seed: u64, mut t: std.Tape) {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..t.pick(64) {
+        let k = t.pick(SERVER_BITS.len() + 2)
+        if k < SERVER_BITS.len() { buf.push_str(SERVER_BITS[k]) } else { buf.push_byte(t.pick(256).to_u8()) }
+    }
+    let r = try smtp.parse_reply(buf.view_of(), smtp.ReplyLimits { max_line: 32, max_lines: 4 })
+    let sane = match r {
+        .Ok(.Some((reply, used))) => used <= buf.len() && reply.code >= 200 && reply.code < 600,
+        .Ok(.None) => true,
+        .Err(_) => true,
+    }
+    assert sane
+}

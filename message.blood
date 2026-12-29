@@ -1,0 +1,282 @@
+/// Building a MIME e-mail message (RFC 5322, RFC 2045-2047, RFC 2231).
+namespace smtp
+
+/// A mailbox: an address with an optional display name.
+pub struct Address {
+    pub name: str = ""
+    pub email: str
+}
+
+/// `Address { email }` with no display name.
+pub fn Address.new(email: str) -> Address {
+    Address { email: email.clone() }
+}
+
+/// `Address { name, email }`.
+pub fn Address.named(name: str, email: str) -> Address {
+    Address { name: name.clone(), email: email.clone() }
+}
+
+/// A file attached to a message.
+pub struct Attachment {
+    pub filename: str
+    /// Such as `application/pdf`; empty sends `application/octet-stream`.
+    pub content_type: str = ""
+    pub data: Vec<u8>
+}
+
+/// An e-mail. Give `text`, `html` or both (both makes a `multipart/alternative`). `bcc`
+/// recipients get the message but never appear in its headers.
+pub struct Message {
+    pub from: Address
+    pub to: Vec<Address> = []
+    pub cc: Vec<Address> = []
+    pub bcc: Vec<Address> = []
+    pub reply_to: Option<Address> = Option<Address>.None
+    pub subject: str = ""
+    pub text: str = ""
+    pub html: str = ""
+    pub attachments: Vec<Attachment> = []
+    /// Extra headers such as `List-Unsubscribe`. Names must be tokens and not ones the builder
+    /// writes; values must be printable ASCII.
+    pub headers: Vec<(str, str)> = []
+    /// When it was sent, in Unix seconds, for the `Date` header.
+    pub date: u64 = 0
+    /// A unique token for `Message-ID` and the MIME boundaries, such as 24 random letters and
+    /// digits; `[A-Za-z0-9._-]`, 1 to 64 bytes.
+    pub id: str
+}
+
+/// Headers the builder writes itself, so `Message.headers` may not set them.
+priv const OWN_HEADERS: [str; 11] = [
+    "from", "to", "cc", "bcc", "reply-to", "subject", "date", "message-id", "mime-version",
+    "content-type", "content-transfer-encoding",
+]
+
+/// Every address the message goes to: `to`, `cc`, then `bcc`.
+pub fn Message.recipients(m: Message) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in m.to { out.push(a.email.clone()) }
+    for a in m.cc { out.push(a.email.clone()) }
+    for a in m.bcc { out.push(a.email.clone()) }
+    out
+}
+
+/// The message as RFC 5322 bytes with CRLF line endings, 7-bit clean: text bodies are UTF-8 in
+/// quoted-printable, attachments base64, non-ASCII headers RFC 2047 words. Fails on an invalid
+/// address, header or id, before anything is written.
+pub fn Message.render(m: Message) -> Vec<u8> fails { smtp.Error } {
+    check_id(m.id)?
+    check_address(m.from.email)?
+    for a in m.to { check_address(a.email)? }
+    for a in m.cc { check_address(a.email)? }
+    for a in m.bcc { check_address(a.email)? }
+    if m.reply_to is .Some(r) { check_address(r.email)? }
+    for (k, v) in m.headers { check_extra_header(k, v)? }
+    for a in m.attachments { check_attachment(a)? }
+
+    let head = ""
+    head.push("Date: ")
+    head.push(format_date(m.date))
+    head.push("\r\nFrom: ")
+    push_mailbox(mut head, m.from)?
+    if m.to.len() > 0 {
+        head.push("\r\nTo: ")
+        push_mailbox_list(mut head, m.to)?
+    }
+    if m.cc.len() > 0 {
+        head.push("\r\nCc: ")
+        push_mailbox_list(mut head, m.cc)?
+    }
+    if m.reply_to is .Some(r) {
+        head.push("\r\nReply-To: ")
+        push_mailbox(mut head, r)?
+    }
+    head.push("\r\nSubject: ")
+    push_header_text(mut head, m.subject)?
+    head.push("\r\nMessage-ID: <")
+    head.push(m.id)
+    head.push("@")
+    let at = m.from.email.find("@") ?? 0
+    head.push(m.from.email[at + 1..m.from.email.len()])
+    head.push(">\r\nMIME-Version: 1.0\r\n")
+    for (k, v) in m.headers {
+        head.push(k)
+        head.push(": ")
+        head.push(v)
+        head.push("\r\n")
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    if m.attachments.len() == 0 {
+        push_body(mut out, m)
+    } else {
+        let mixed = boundary(m.id, "mix")
+        out.push_str("Content-Type: multipart/mixed; boundary=\"")
+        out.push_str(mixed)
+        out.push_str("\"\r\n\r\n")
+        open_part(mut out, mixed)
+        push_body(mut out, m)
+        for a in m.attachments {
+            open_part(mut out, mixed)
+            push_attachment(mut out, a)
+        }
+        close_parts(mut out, mixed)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A boundary that encoded content can never contain: quoted-printable always follows `=`
+/// with hex or a line break, and base64 has no `=_`.
+priv fn boundary(id: str, kind: str) -> str {
+    let b = "=_"
+    b.push(kind)
+    b.push("_")
+    b.push(id)
+    b
+}
+
+priv fn open_part(mut out: std.bytes.Bytes, b: str) {
+    out.push_str("--")
+    out.push_str(b)
+    out.push_str("\r\n")
+}
+
+priv fn close_parts(mut out: std.bytes.Bytes, b: str) {
+    out.push_str("--")
+    out.push_str(b)
+    out.push_str("--\r\n")
+}
+
+/// Writes the text and HTML bodies: one part, or a `multipart/alternative` with both.
+priv fn push_body(mut out: std.bytes.Bytes, m: Message) {
+    if !m.html.is_empty() && !m.text.is_empty() {
+        let alt = boundary(m.id, "alt")
+        out.push_str("Content-Type: multipart/alternative; boundary=\"")
+        out.push_str(alt)
+        out.push_str("\"\r\n\r\n")
+        open_part(mut out, alt)
+        push_text_part(mut out, "text/plain", m.text)
+        open_part(mut out, alt)
+        push_text_part(mut out, "text/html", m.html)
+        close_parts(mut out, alt)
+    } else if !m.html.is_empty() {
+        push_text_part(mut out, "text/html", m.html)
+    } else {
+        push_text_part(mut out, "text/plain", m.text)
+    }
+}
+
+priv fn push_text_part(mut out: std.bytes.Bytes, content_type: str, text: str) {
+    out.push_str("Content-Type: ")
+    out.push_str(content_type)
+    out.push_str("; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    push_quoted_printable(mut out, std.bytes.of_str(text))
+    out.push_str("\r\n")
+}
+
+priv fn push_attachment(mut out: std.bytes.Bytes, a: Attachment) {
+    let ct = if a.content_type.is_empty() { "application/octet-stream" } else { a.content_type.clone() }
+    out.push_str("Content-Type: ")
+    out.push_str(ct)
+    out.push_str("\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; ")
+    if is_printable_ascii(a.filename) {
+        out.push_str("filename=\"")
+        let run = 0u64
+        for i in 0..a.filename.len() {
+            let c = a.filename.byte(i)
+            if c == 34 || c == 92 {
+                out.push_str(a.filename[run..i])
+                out.push_str("\\")
+                run = i
+            }
+        }
+        out.push_str(a.filename[run..a.filename.len()])
+        out.push_str("\"")
+    } else {
+        out.push_str("filename*=UTF-8''")
+        push_rfc2231(mut out, a.filename)
+    }
+    out.push_str("\r\n\r\n")
+    push_base64_lines(mut out, a.data)
+}
+
+/// Appends `s` percent-encoded for an RFC 2231 parameter value.
+priv fn push_rfc2231(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            out.push_byte(HEX.byte((c / 16).to_u64()))
+            out.push_byte(HEX.byte((c % 16).to_u64()))
+        }
+    }
+}
+
+priv fn push_mailbox(mut out: str, a: Address) fails { smtp.Error } {
+    if a.name.is_empty() {
+        out.push(a.email)
+        return
+    }
+    push_display_name(mut out, a.name)?
+    out.push(" <")
+    out.push(a.email)
+    out.push(">")
+}
+
+priv fn push_mailbox_list(mut out: str, list: Vec<Address>) fails { smtp.Error } {
+    for i in 0..list.len() {
+        if i > 0 { out.push(",\r\n ") }
+        push_mailbox(mut out, list[i])?
+    }
+}
+
+priv fn check_id(id: str) fails { smtp.Error } {
+    if id.is_empty() || id.len() > 64 { fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "message id must be 1 to 64 bytes" } }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95
+        if !ok { fail smtp.Error { kind: .InvalidConfig, stage: .Setup, detail: "message id must be [A-Za-z0-9._-]" } }
+    }
+}
+
+priv fn check_extra_header(name: str, value: str) fails { smtp.Error } {
+    if name.is_empty() || name.len() > 76 { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: name.clone() } }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+        if !ok { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: name.clone() } }
+    }
+    for own in OWN_HEADERS {
+        if lower_eq(name, own) { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: name.clone() } }
+    }
+    if !is_printable_ascii(value) || value.len() > 900 { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: name.clone() } }
+}
+
+priv fn check_attachment(a: Attachment) fails { smtp.Error } {
+    if a.filename.is_empty() || has_line_break(a.filename) { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: "attachment filename" } }
+    for i in 0..a.filename.len() {
+        if a.filename.byte(i) < 32 { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: "attachment filename" } }
+    }
+    let ct = a.content_type
+    for i in 0..ct.len() {
+        let c = ct.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 43 || c == 47
+        if !ok { fail smtp.Error { kind: .InvalidHeader, stage: .Setup, detail: "attachment content type" } }
+    }
+}
+
+/// Does `a` equal `lower`, ignoring ASCII case (`lower` must be lower case).
+priv fn lower_eq(a: str, lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        let l = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if l != lower.byte(i) { return false }
+    }
+    true
+}

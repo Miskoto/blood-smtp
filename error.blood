@@ -1,0 +1,128 @@
+/// Errors for `smtp`.
+namespace smtp
+
+/// Where in the SMTP conversation something happened.
+@derive(Copy, Eq, Hash)
+pub enum Stage {
+    Setup
+    Connect
+    Greeting
+    Ehlo
+    StartTls
+    Auth
+    Mail
+    Rcpt
+    Data
+    Message
+}
+
+/// What went wrong.
+@derive(Copy, Eq, Hash)
+pub enum ErrorKind {
+    /// An address is empty, too long, not `local@domain`, or holds whitespace, controls or
+    /// characters that could break a header or command.
+    InvalidAddress
+    /// A header name or value would break the message (a line break, a non-token name, or a
+    /// header the builder writes itself).
+    InvalidHeader
+    /// The `Config` or envelope cannot work: a bad EHLO name, no recipients, a `Message.id`
+    /// that is not `[A-Za-z0-9._-]`, or credentials with `TlsMode.Plaintext`.
+    InvalidConfig
+    /// The server sent something that is not an SMTP reply.
+    BadReply
+    /// A reply line or a whole reply is longer than the limits allow.
+    ReplyTooLong
+    /// The server refused the step in `stage`; `code` and `detail` are its reply.
+    Rejected
+    /// TLS is required but the server does not offer STARTTLS, or refused it.
+    TlsUnavailable
+    /// The server sent bytes after its STARTTLS go-ahead and before the handshake: they could
+    /// be injected commands (CVE-2011-0411), so the connection is dropped.
+    StartTlsInjection
+    /// Credentials were given but the server offers neither AUTH PLAIN nor AUTH LOGIN.
+    AuthUnavailable
+    /// The server refused the credentials.
+    AuthFailed
+    /// The server refused every recipient.
+    NoRecipients
+    /// The message is larger than the server's advertised SIZE.
+    MessageTooLarge
+    /// `Client` was driven out of order, such as `tls_started` with no STARTTLS pending.
+    Misuse
+    /// The connection could not be made, broke, or closed early (`smtp.net`).
+    Network
+    /// The server did not answer before the deadline (`smtp.net`).
+    Timeout
+    /// The TLS handshake failed, the certificate did not verify for the host, or the trust
+    /// roots could not be loaded (`smtp.net`).
+    TlsFailed
+}
+
+/// An `smtp` failure: what, where, and the server's reply when there was one (`code` 0
+/// otherwise). `detail` never holds credentials.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub stage: Stage
+    pub code: u64 = 0
+    pub detail: str = ""
+}
+
+impl std.Show for Stage {
+    fn show(s: Self, mut out: str) {
+        match s {
+            Stage.Setup => out.push("setup"),
+            Stage.Connect => out.push("connect"),
+            Stage.Greeting => out.push("greeting"),
+            Stage.Ehlo => out.push("EHLO"),
+            Stage.StartTls => out.push("STARTTLS"),
+            Stage.Auth => out.push("AUTH"),
+            Stage.Mail => out.push("MAIL FROM"),
+            Stage.Rcpt => out.push("RCPT TO"),
+            Stage.Data => out.push("DATA"),
+            Stage.Message => out.push("message"),
+        }
+    }
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut out: str) {
+        match k {
+            ErrorKind.InvalidAddress => out.push("invalid address"),
+            ErrorKind.InvalidHeader => out.push("invalid header"),
+            ErrorKind.InvalidConfig => out.push("invalid config"),
+            ErrorKind.BadReply => out.push("malformed server reply"),
+            ErrorKind.ReplyTooLong => out.push("server reply too long"),
+            ErrorKind.Rejected => out.push("rejected by server"),
+            ErrorKind.TlsUnavailable => out.push("TLS unavailable"),
+            ErrorKind.StartTlsInjection => out.push("data injected before TLS"),
+            ErrorKind.AuthUnavailable => out.push("no supported AUTH mechanism"),
+            ErrorKind.AuthFailed => out.push("authentication failed"),
+            ErrorKind.NoRecipients => out.push("every recipient refused"),
+            ErrorKind.MessageTooLarge => out.push("message larger than server SIZE"),
+            ErrorKind.Misuse => out.push("client driven out of order"),
+            ErrorKind.Network => out.push("network error"),
+            ErrorKind.Timeout => out.push("timed out"),
+            ErrorKind.TlsFailed => out.push("TLS failed"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        std.Show.show(e.kind, mut out)
+        out.push(" at ")
+        std.Show.show(e.stage, mut out)
+        if e.code != 0 {
+            out.push(": ")
+            std.text.push_u64(mut out, e.code)
+            if !e.detail.is_empty() {
+                out.push(" ")
+                out.push(e.detail)
+            }
+        } else if !e.detail.is_empty() {
+            out.push(": ")
+            out.push(e.detail)
+        }
+    }
+}
